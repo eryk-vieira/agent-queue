@@ -1,0 +1,100 @@
+#!/bin/bash
+# Fila de checagens pesadas para uma máquina com vários agentes: uma por vez,
+# somando todos os agentes e todos os projetos.
+#
+# Roda no lugar do `pnpm` e do `npx`, por links que vêm antes deles no PATH
+# (veja o install.sh). O que não é checagem pesada passa direto.
+#
+# CHECK_QUEUE=off                  pula a fila uma vez
+# CHECK_QUEUE_WAIT=1800            segundos de espera antes de desistir
+# CHECK_QUEUE_TYPECHECK_LIMIT=300  segundos até encerrar um typecheck: preso, ele
+#                                  enche a memória e segura a fila
+
+self=$(readlink -f "$0")
+name=$(basename "$0")
+
+# O programa de verdade: o primeiro do PATH que não é este arquivo.
+real=
+while IFS= read -r candidate; do
+  if [ "$(readlink -f "$candidate")" != "$self" ]; then
+    real=$candidate
+    break
+  fi
+done < <(type -aP "$name")
+if [ -z "$real" ]; then
+  echo "[fila] $name não encontrado no PATH" >&2
+  exit 127
+fi
+
+heavy() {
+  # Já dentro da fila (ex.: `pnpm build` chama `pnpm run validate:i18n`).
+  [ -n "$CHECK_QUEUE_HELD" ] && return 1
+  [ "$CHECK_QUEUE" = off ] && return 1
+  [ -n "$CI" ] && return 1
+
+  # O primeiro argumento que não é opção, pulando run/exec/dlx.
+  local arg skip=''
+  cmd=''
+  for arg in "$@"; do
+    if [ -n "$skip" ]; then skip=; continue; fi
+    case $arg in
+      -C | --dir | --filter | -F) skip=1 ;;
+      -*) ;;
+      run | exec | dlx) [ -z "$cmd" ] || break ;;
+      *) cmd=$arg; break ;;
+    esac
+  done
+
+  case $cmd in
+    typecheck | build | lint | format | format:check | knip) return 0 ;;
+    tsc | eslint | prettier) return 0 ;;
+    test | test:run | test:coverage | vitest)
+      # O modo watch, num terminal, ficaria com a fila para sempre.
+      [ -t 0 ] || return 0
+      for arg in "$@"; do
+        case $arg in run | --run | test:run | test:coverage) return 0 ;; esac
+      done
+      return 1
+      ;;
+  esac
+  return 1
+}
+
+heavy "$@" || exec "$real" "$@"
+
+dir=${XDG_RUNTIME_DIR:-/tmp}
+lock=$dir/check-queue.lock
+info=$dir/check-queue.info
+wait_s=${CHECK_QUEUE_WAIT:-1800}
+
+# A trava fica no descritor 9, herdado pelos filhos: se o comando for morto e
+# deixar um processo órfão gastando memória, a vaga continua ocupada.
+exec 9>>"$lock"
+if ! flock -n 9; then
+  echo "[fila] esperando a vez: $(cat "$info" 2>/dev/null)" >&2
+  if ! flock -w "$wait_s" 9; then
+    echo "[fila] ${wait_s}s sem vez; não rodei. Na frente: $(cat "$info" 2>/dev/null)" >&2
+    exit 75
+  fi
+  echo "[fila] minha vez" >&2
+fi
+echo "pid $$, desde $(date +%H:%M:%S), em $(basename "$PWD"): $name $*" >"$info"
+
+export CHECK_QUEUE_HELD=1
+
+# Num terminal, quem está olhando encerra com Ctrl+C.
+limit=
+case $cmd in typecheck | tsc) [ -t 0 ] || limit=${CHECK_QUEUE_TYPECHECK_LIMIT:-300} ;; esac
+[ -n "$limit" ] || exec "$real" "$@"
+
+# O timeout encerra o grupo inteiro, com o tsc que o pnpm abriu.
+timeout -k 10 "$limit" "$real" "$@" <&0 &
+child=$!
+trap 'kill -TERM "$child" 2>/dev/null' TERM INT HUP
+wait "$child"
+code=$?
+while kill -0 "$child" 2>/dev/null; do wait "$child"; code=$?; done
+if [ "$code" = 124 ] || [ "$code" = 137 ]; then
+  echo "[fila] typecheck encerrado: passou de ${limit}s ou foi morto. Não repita igual: veja o que mudou nos tipos." >&2
+fi
+exit "$code"
